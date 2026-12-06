@@ -1,0 +1,36 @@
+[package]
+name = "wraith"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Wraith - a RAT-focused antivirus engine with real-time protection and a pure-Rust desktop GUI"
+license = "MIT"
+readme = "README.md"
+default-run = "wraith"
+keywords = ["antivirus", "rat", "security", "malware", "realtime"]
+categories = ["security", "command-line-utilities"]
+
+[lib]
+name = "wraith"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wraith"
+path = "src/main.rs"
+
+[[bin]]
+name = "wraith-cli"
+path = "src/bin/wraith-cli.rs"
+
+[dependencies]
+# Wraith is deliberately dependency-free: everything below is implemented on
+# top of the Rust standard library (plus thin, hand-written OS bindings).
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
