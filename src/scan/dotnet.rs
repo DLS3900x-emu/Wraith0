@@ -515,6 +515,16 @@ pub fn parse(metadata: &[u8]) -> Option<DotNetInfo> {
     Some(info)
 }
 
+/// Extract the metadata blob of a managed image.
+pub fn metadata_blob(pe: &PeFile, data: &[u8]) -> Option<Vec<u8>> {
+    let off = pe.rva_to_offset(pe.clr_metadata_rva)?;
+    let end = off.checked_add(pe.clr_metadata_size as usize)?;
+    if end > data.len() {
+        return None;
+    }
+    Some(data[off..end].to_vec())
+}
+
 /// Read the embedded managed resources of a .NET image.
 ///
 /// Each entry of the `ManifestResource` table with a nil implementation points

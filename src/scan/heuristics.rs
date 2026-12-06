@@ -1358,6 +1358,28 @@ fn script_findings(lang: Lang, data: &[u8]) -> Vec<Finding> {
         out.push(f);
     }
 
+    // Download and execute: a script that fetches remote content and then
+    // runs something is a dropper, whatever language it is written in.
+    const DOWNLOADS: &[&str] = &[
+        "downloadstring", "downloaddata", "downloadfile", "xmlhttp", "winhttp", "certutil", "bitsadmin", "wget ",
+        "curl ", "invoke-webrequest", "start-bitstransfer",
+    ];
+    const EXECUTES: &[&str] = &[
+        "iex", "invoke-expression", "wscript.shell", "shell.application", "start-process", "cmd.exe", "powershell",
+        "mshta", "rundll32", "regsvr32", "sh -c", "bash -c", ".run ", "exec(",
+    ];
+    let dl: Vec<&&str> = DOWNLOADS.iter().filter(|p| lower.contains(**p)).collect();
+    let ex: Vec<&&str> = EXECUTES.iter().filter(|p| lower.contains(**p)).collect();
+    if !dl.is_empty() && !ex.is_empty() {
+        let mut f = Finding::new("SCRIPT.DROP_AND_RUN", "Script downloads and executes code", 100, Category::Script)
+            .desc("The script fetches remote content and launches a command or program, which is how droppers deliver payloads.")
+            .mitre(&["T1105", "T1059"]);
+        for p in dl.iter().take(2).chain(ex.iter().take(2)) {
+            f = f.evidence(format!("'{}'", p));
+        }
+        out.push(f);
+    }
+
     // Obfuscation metrics.
     let backticks = lower.matches('`').count();
     let charcasts = lower.matches("[char]").count() + lower.matches("chr(").count() + lower.matches("char(").count();

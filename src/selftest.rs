@@ -924,12 +924,7 @@ const RW: u32 = 0xC000_0040;
 
 /// Extract the metadata blob of a managed image.
 pub fn clr_metadata(pe: &crate::scan::pe::PeFile, data: &[u8]) -> Option<Vec<u8>> {
-    let off = pe.rva_to_offset(pe.clr_metadata_rva)?;
-    let end = off.checked_add(pe.clr_metadata_size as usize)?;
-    if end > data.len() {
-        return None;
-    }
-    Some(data[off..end].to_vec())
+    crate::scan::dotnet::metadata_blob(pe, data)
 }
 
 /// Write the full sample set into `dir` and describe each file.
