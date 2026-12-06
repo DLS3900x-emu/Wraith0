@@ -140,6 +140,11 @@ impl<'a> Ui<'a> {
         self.input.pressed_at.is_some() && !self.field_clicked
     }
 
+    /// The region that was clicked this frame, if any.
+    pub fn click(&self) -> Option<u64> {
+        self.click
+    }
+
     // ---- text -----------------------------------------------------------
 
     pub fn text(&mut self, f: FontId, x: f32, y: f32, s: &str, size: f32, c: Color) -> f32 {

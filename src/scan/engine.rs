@@ -82,7 +82,19 @@ fn own_executables() -> &'static [(u64, String)] {
             return out;
         };
         let mut candidates = vec![exe.clone()];
+        // The Wraith executables beside this one, and in the two directories
+        // above it: a Cargo `target/<profile>` folder and its `examples`.
+        let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+            if let Some(up) = dir.parent() {
+                dirs.push(up.to_path_buf());
+                if let Some(up) = up.parent() {
+                    dirs.push(up.to_path_buf());
+                }
+            }
+        }
+        for dir in &dirs {
             for name in ["wraith", "wraith.exe", "wraith-cli", "wraith-cli.exe"] {
                 let p = dir.join(name);
                 if p != exe {

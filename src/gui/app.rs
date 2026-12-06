@@ -1211,9 +1211,15 @@ impl App {
             let mut ui = Ui::begin(&mut *cv, &input, now, &last, &mut press, &mut focus);
             self.frame(&mut ui);
             let elsewhere = ui.clicked_elsewhere();
+            let clicked = ui.click();
             self.regions = ui.end();
             if elsewhere {
                 focus = None;
+            }
+            // A click is acted on while the frame is drawn, so parts of the
+            // frame can already be out of date: draw once more.
+            if clicked.is_some() {
+                self.dirty = true;
             }
         }
         self.press = press;
@@ -1256,16 +1262,17 @@ impl App {
         ui.text(FontId::Bold, 56.0, 38.0, "WRAITH", 18.0, th.text);
         ui.text(FontId::Medium, 56.0, 53.0, crate::TAGLINE, size::TINY, th.text_muted);
 
+        // The click is handled before anything is drawn, so the page and
+        // every navigation entry are drawn for the page it selects.
+        if let Some(i) = (0..Page::ALL.len() as u64).find(|i| ui.clicked(NAV + i)) {
+            self.set_page(Page::ALL[i as usize]);
+        }
+
         let mut y = 88.0;
         for (i, page) in Page::ALL.iter().enumerate() {
             let item = Rect::new(12.0, y, r.w - 24.0, 40.0);
             let id = NAV + i as u64;
-            // The click is handled before the item is drawn, so the page
-            // and its navigation entry change in the same frame.
             ui.region(id, item);
-            if ui.clicked(id) {
-                self.set_page(*page);
-            }
             let selected = self.page == *page;
             if selected {
                 ui.cv.fill_rrect(item, 8.0, th.surface_alt);
