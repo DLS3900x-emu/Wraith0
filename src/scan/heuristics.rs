@@ -775,7 +775,8 @@ fn in_trusted_system_dir(path: &Path) -> bool {
 }
 
 /// Locations where legitimate executables are rare, on every platform.
-fn is_suspicious_location(full: &str) -> bool {
+/// Accepts paths with either separator.
+pub fn is_suspicious_location(full: &str) -> bool {
     let p = full.replace('\\', "/");
     [
         "/temp/", "/tmp/", "/appdata/local/temp", "/downloads/", "/users/public", "/public/", "/programdata/",
