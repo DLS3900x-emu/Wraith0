@@ -121,6 +121,14 @@ struct BitmapInfo {
     colors: [u32; 3],
 }
 
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    flags: u32,
+    track: Hwnd,
+    hover_time: u32,
+}
+
 const NULL: *mut c_void = std::ptr::null_mut();
 
 #[link(name = "user32")]
@@ -165,8 +173,16 @@ extern "system" {
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> Hcursor;
-    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
+    fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
     fn SetProcessDPIAware() -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn GetProcAddress(module: Hinstance, name: *const u8) -> *mut c_void;
 }
 
 #[link(name = "gdi32")]
@@ -205,6 +221,7 @@ const LOGPIXELSX: i32 = 88;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 const IDC_ARROW: usize = 32512;
+const TME_LEAVE: u32 = 0x0000_0002;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
@@ -219,7 +236,6 @@ const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
-const WM_SYSCHAR: u32 = 0x0106;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -230,6 +246,7 @@ const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_MOUSEHWHEEL: u32 = 0x020e;
 const WM_DPICHANGED: u32 = 0x02e0;
+const WM_MOUSELEAVE: u32 = 0x02a3;
 
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
@@ -272,17 +289,35 @@ fn vk_to_key(vk: u32) -> Option<Key> {
     })
 }
 
-/// The key a `WM_CHAR` code unit stands for.
-fn char_to_key(unit: u32) -> Option<Key> {
-    Some(match unit {
-        0x0d | 0x0a => Key::Enter,
-        0x09 => Key::Tab,
-        0x08 => Key::Backspace,
-        0x1b => Key::Escape,
-        0x7f => Key::Delete,
-        0x20..=0xd7ff | 0xe000..=0xfffd | 0x1_0000..=0x10_ffff => Key::Char(char::from_u32(unit)?),
+/// The key a virtual-key code stands for when Ctrl is held: the shortcuts.
+///
+/// Letters and digits are not reported from `WM_KEYDOWN` on a plain press
+/// (`WM_CHAR` delivers the text they type), but with Ctrl held `WM_CHAR`
+/// carries a control code instead of the letter, so the shortcut is taken
+/// from the virtual key. Ctrl+Alt is AltGr on most layouts and types a
+/// character, which `WM_CHAR` reports, so it is left alone here.
+fn vk_to_shortcut(vk: u32, m: Mods) -> Option<Key> {
+    if !m.ctrl || m.alt {
+        return None;
+    }
+    Some(Key::Char(match vk {
+        0x30..=0x39 => (b'0' + (vk - 0x30) as u8) as char,
+        0x41..=0x5a => (b'a' + (vk - 0x41) as u8) as char,
         _ => return None,
-    })
+    }))
+}
+
+/// The key a `WM_CHAR` code unit stands for.
+///
+/// Only text is reported here. Control codes (Enter, Tab, Backspace,
+/// Escape, Delete) are left out on purpose: those keys already arrive as
+/// `WM_KEYDOWN` with a virtual-key code, and reporting them again would
+/// act on every key press twice.
+fn char_to_key(unit: u32) -> Option<Key> {
+    match unit {
+        0x20..=0xd7ff | 0xe000..=0xfffd | 0x1_0000..=0x10_ffff => Some(Key::Char(char::from_u32(unit)?)),
+        _ => None,
+    }
 }
 
 unsafe fn mods() -> Mods {
@@ -306,6 +341,7 @@ struct State {
     quit: bool,
     close_reported: bool,
     high_surrogate: Option<u32>,
+    tracking: bool,
 }
 
 impl State {
@@ -322,6 +358,7 @@ impl State {
             quit: false,
             close_reported: false,
             high_surrogate: None,
+            tracking: false,
         }
     }
 
@@ -415,7 +452,7 @@ impl State {
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MinMaxInfo);
-                info.pt_min_track_size = Point { x: 900, y: 640 };
+                info.pt_min_track_size = Point { x: (900.0 * self.scale) as i32, y: (640.0 * self.scale) as i32 };
                 Some(0)
             }
             WM_PAINT => {
@@ -435,8 +472,10 @@ impl State {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let repeat = (l >> 30) & 1 != 0;
-                if let Some(key) = vk_to_key(w as u32) {
-                    self.events.push_back(InputEvent::KeyDown { key, mods: mods(), repeat });
+                let m = mods();
+                let key = vk_to_key(w as u32).or_else(|| vk_to_shortcut(w as u32, m));
+                if let Some(key) = key {
+                    self.events.push_back(InputEvent::KeyDown { key, mods: m, repeat });
                 }
                 None
             }
@@ -446,7 +485,9 @@ impl State {
                 }
                 None
             }
-            WM_CHAR | WM_SYSCHAR => {
+            // `WM_SYSCHAR` (Alt+key) belongs to the system menu; the key
+            // itself already arrived as `WM_SYSKEYDOWN`.
+            WM_CHAR => {
                 self.text(w, l);
                 None
             }
@@ -454,30 +495,40 @@ impl State {
                 let (x, y) = self.point(low_word(l as usize) as i32, high_word(l as usize) as i32);
                 self.mouse = (x, y);
                 self.events.push_back(InputEvent::MouseMove { x, y });
+                if !self.tracking {
+                    let mut t = TrackMouseEvent { cb_size: size_of::<TrackMouseEvent>() as u32, flags: TME_LEAVE, track: hwnd, hover_time: 0 };
+                    self.tracking = TrackMouseEvent(&mut t) != 0;
+                }
                 Some(0)
             }
-            WM_LBUTTONDOWN => {
-                self.push_mouse(l, MouseButton::Left, true);
+            // The pointer left the window: park it outside so nothing stays
+            // highlighted.
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.mouse = (-1.0, -1.0);
+                self.events.push_back(InputEvent::MouseMove { x: -1.0, y: -1.0 });
                 Some(0)
             }
-            WM_LBUTTONUP => {
-                self.push_mouse(l, MouseButton::Left, false);
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                let button = match msg {
+                    WM_LBUTTONDOWN => MouseButton::Left,
+                    WM_RBUTTONDOWN => MouseButton::Right,
+                    _ => MouseButton::Middle,
+                };
+                // Keep receiving the pointer until the button is released,
+                // even when that happens outside the window.
+                SetCapture(hwnd);
+                self.push_mouse(l, button, true);
                 Some(0)
             }
-            WM_RBUTTONDOWN => {
-                self.push_mouse(l, MouseButton::Right, true);
-                Some(0)
-            }
-            WM_RBUTTONUP => {
-                self.push_mouse(l, MouseButton::Right, false);
-                Some(0)
-            }
-            WM_MBUTTONDOWN => {
-                self.push_mouse(l, MouseButton::Middle, true);
-                Some(0)
-            }
-            WM_MBUTTONUP => {
-                self.push_mouse(l, MouseButton::Middle, false);
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let button = match msg {
+                    WM_LBUTTONUP => MouseButton::Left,
+                    WM_RBUTTONUP => MouseButton::Right,
+                    _ => MouseButton::Middle,
+                };
+                ReleaseCapture();
+                self.push_mouse(l, button, false);
                 Some(0)
             }
             WM_MOUSEWHEEL => {
@@ -510,6 +561,26 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -
     DefWindowProcW(hwnd, msg, w, l)
 }
 
+/// Make the process per-monitor DPI aware where the system supports it, so
+/// the window stays sharp on a display with a different scaling factor, and
+/// system-DPI aware otherwise.
+unsafe fn set_dpi_awareness() {
+    type SetContext = unsafe extern "system" fn(isize) -> i32;
+    let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if !user32.is_null() {
+        let f = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+        if !f.is_null() {
+            // SAFETY: the address came from `GetProcAddress` for a function
+            // with this exact signature; `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is -4.
+            let f: SetContext = std::mem::transmute(f);
+            if f(-4) != 0 {
+                return;
+            }
+        }
+    }
+    SetProcessDPIAware();
+}
+
 pub struct Win32Window {
     hwnd: Hwnd,
     state: *mut State,
@@ -518,7 +589,7 @@ pub struct Win32Window {
 impl Win32Window {
     pub fn open(title: &str, width: u32, height: u32) -> Result<Win32Window, String> {
         unsafe {
-            SetProcessDPIAware();
+            set_dpi_awareness();
             let instance = GetModuleHandleW(std::ptr::null());
             let class = WndClassExW {
                 cb_size: size_of::<WndClassExW>() as u32,
@@ -669,10 +740,27 @@ mod tests {
         assert_eq!(char_to_key('a' as u32), Some(Key::Char('a')));
         assert_eq!(char_to_key(0xe9), Some(Key::Char('é')));
         assert_eq!(char_to_key(0x1f600), Some(Key::Char('😀')));
-        assert_eq!(char_to_key(0x0d), Some(Key::Enter));
-        assert_eq!(char_to_key(0x09), Some(Key::Tab));
-        assert_eq!(char_to_key(0x1b), Some(Key::Escape));
+        // Control codes arrive as virtual keys instead (see vk_to_key).
+        assert_eq!(char_to_key(0x0d), None);
+        assert_eq!(char_to_key(0x09), None);
+        assert_eq!(char_to_key(0x08), None);
+        assert_eq!(char_to_key(0x1b), None);
+        assert_eq!(char_to_key(0x7f), None);
         assert_eq!(char_to_key(0xd800), None);
+    }
+
+    #[test]
+    fn ctrl_shortcuts_come_from_virtual_keys() {
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let altgr = Mods { ctrl: true, alt: true, ..Default::default() };
+        let plain = Mods::default();
+        assert_eq!(vk_to_shortcut(b'Q' as u32, ctrl), Some(Key::Char('q')));
+        assert_eq!(vk_to_shortcut(0x31, ctrl), Some(Key::Char('1')));
+        assert_eq!(vk_to_shortcut(0x36, ctrl), Some(Key::Char('6')));
+        assert_eq!(vk_to_shortcut(b'Q' as u32, plain), None);
+        assert_eq!(vk_to_shortcut(b'Q' as u32, altgr), None);
+        assert_eq!(vk_to_shortcut(0x10, ctrl), None);
+        assert_eq!(vk_to_shortcut(0x2e, ctrl), None);
     }
 
     #[test]
@@ -687,6 +775,9 @@ mod tests {
     #[test]
     fn struct_layouts_match_the_api() {
         assert_eq!(size_of::<BitmapInfoHeader>(), 40);
+        assert_eq!(size_of::<TrackMouseEvent>(), if size_of::<usize>() == 8 { 24 } else { 16 });
+        assert_eq!(size_of::<Msg>(), if size_of::<usize>() == 8 { 48 } else { 28 });
+        assert_eq!(size_of::<PaintStruct>(), if size_of::<usize>() == 8 { 72 } else { 64 });
         assert_eq!(size_of::<WndClassExW>(), if size_of::<usize>() == 8 { 80 } else { 48 });
     }
 }
