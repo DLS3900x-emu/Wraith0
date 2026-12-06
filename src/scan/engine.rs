@@ -11,6 +11,7 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::core::json::Json;
 use crate::core::{fs as cfs, hash, text, threadpool, time};
@@ -64,6 +65,56 @@ fn unpackable(kind: FileKind) -> bool {
         kind,
         FileKind::Zip | FileKind::Jar | FileKind::Apk | FileKind::OfficeOpenXml | FileKind::Gzip | FileKind::Tar
     )
+}
+
+/// Sizes and SHA-256 digests of Wraith's own executables: the running
+/// program and the binaries that sit beside it.
+///
+/// Wraith carries its indicators inside itself, so a plain content scan of
+/// its own image finds them and reports ransomware. A file that is
+/// byte-for-byte one of these is Wraith and is left alone; anything else
+/// of the same size is hashed and scanned as usual.
+fn own_executables() -> &'static [(u64, String)] {
+    static OWN: OnceLock<Vec<(u64, String)>> = OnceLock::new();
+    OWN.get_or_init(|| {
+        let mut out: Vec<(u64, String)> = Vec::new();
+        let Ok(exe) = std::env::current_exe() else {
+            return out;
+        };
+        let mut candidates = vec![exe.clone()];
+        if let Some(dir) = exe.parent() {
+            for name in ["wraith", "wraith.exe", "wraith-cli", "wraith-cli.exe"] {
+                let p = dir.join(name);
+                if p != exe {
+                    candidates.push(p);
+                }
+            }
+        }
+        for p in candidates {
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+                continue;
+            }
+            if let Ok(d) = hash::Digests::of_file(&p, None) {
+                let key = (meta.len(), d.sha256);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Whether `data` is one of Wraith's own executables.
+fn is_own_executable(data: &[u8]) -> bool {
+    let len = data.len() as u64;
+    let own = own_executables();
+    if !own.iter().any(|(n, _)| *n == len) {
+        return false;
+    }
+    let sha = hash::sha256_hex(data);
+    own.iter().any(|(n, s)| *n == len && *s == sha)
 }
 
 fn failed(path: &Path, reason: &str, detail: String, started: u64) -> ScanReport {
@@ -142,6 +193,15 @@ impl Engine {
         }
         match cfs::read_file(path, self.options.max_file_size as usize) {
             Ok(data) => {
+                if is_own_executable(&data) {
+                    let mut r = ScanReport::default();
+                    r.path = cfs::path_str(path);
+                    r.size = meta.len();
+                    r.modified = modified;
+                    r.skipped = Some("Wraith's own executable".into());
+                    r.scan_time_us = time::now_unix_us().saturating_sub(started);
+                    return r;
+                }
                 let mut r = self.analyze(&data, path, 0);
                 r.modified = modified;
                 r.scan_time_us = time::now_unix_us().saturating_sub(started);
@@ -675,6 +735,25 @@ mod tests {
         let r = e.scan_file(&dir);
         assert_eq!(r.skipped.as_deref(), Some("not a regular file"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wraiths_own_executable_is_not_scanned() {
+        // The test binary carries the same embedded indicators as the
+        // shipped program, so scanning it would report ransomware.
+        let e = Engine::builtin().with_options(ScanOptions { max_file_size: u64::MAX, ..Default::default() });
+        let exe = std::env::current_exe().unwrap();
+        let r = e.scan_file(&exe);
+        assert_eq!(r.skipped.as_deref(), Some("Wraith's own executable"));
+        assert_eq!(r.verdict, Verdict::Clean);
+        assert!(r.errors.is_empty());
+        assert!(r.findings.is_empty());
+
+        let bytes = std::fs::read(&exe).unwrap();
+        assert!(is_own_executable(&bytes));
+        // A file that merely has the same size is not Wraith.
+        assert!(!is_own_executable(&vec![0u8; bytes.len()]));
+        assert!(!is_own_executable(b""));
     }
 
     #[test]
