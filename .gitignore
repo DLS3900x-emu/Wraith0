@@ -11,4 +11,7 @@ Thumbs.db
 .vscode/
 /tmp/
 /dist/
-/release/
+# The Windows release binaries are tracked so they can be downloaded
+# from the repository and linked from the GitHub release.
+!/release/wraith.exe
+!/release/wraith-cli.exe
