@@ -1087,6 +1087,8 @@ pub fn generate_samples(dir: &Path) -> std::io::Result<Vec<Sample>> {
     add("clean.txt", b"hello world\nthis file is completely harmless\n".to_vec(), Expect::Clean, None, "plain text")?;
     let pe = PeBuilder::new()
         .section(".rdata", RW, b"The quick brown fox jumps over the lazy dog.\0".to_vec())
+        .import("KERNEL32.dll", &["Sleep", "GetTickCount", "ExitProcess", "GetLastError"])
+        .import("USER32.dll", &["MessageBoxA"])
         .build();
     add("clean.exe", pe, Expect::Clean, None, "benign PE")?;
 

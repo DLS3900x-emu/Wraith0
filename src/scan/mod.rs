@@ -5,9 +5,11 @@
 mod testdata;
 
 pub mod archive;
+pub mod config_extract;
 pub mod dotnet;
 pub mod elf;
 pub mod filetype;
+pub mod heuristics;
 pub mod macho;
 pub mod models;
 pub mod pe;

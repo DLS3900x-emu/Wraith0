@@ -141,14 +141,30 @@ pub fn file_identity(meta: &fs::Metadata) -> String {
     }
 }
 
+/// The last component of a path, treating both `/` and `\` as separators so
+/// that Windows paths are handled correctly on every platform.
+pub fn base_name(path: &Path) -> String {
+    let s = path_str(path);
+    let s = s.trim_end_matches(['/', '\\']);
+    match s.rsplit_once(['/', '\\']) {
+        Some((_, name)) => name.to_string(),
+        None => s.to_string(),
+    }
+}
+
 /// File name extension in lower case, without the dot.
 pub fn extension(path: &Path) -> String {
-    path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+    let name = base_name(path);
+    match name.rsplit_once('.') {
+        // A leading dot marks a hidden file, not an extension.
+        Some((stem, ext)) if !stem.is_empty() && !ext.contains(['/', '\\']) => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
 }
 
 /// File name as a lossy string.
 pub fn file_name(path: &Path) -> String {
-    path.file_name().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
+    base_name(path)
 }
 
 /// Path as a lossy string.
