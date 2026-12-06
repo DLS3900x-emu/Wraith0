@@ -138,7 +138,9 @@ struct Inner {
     vault: Mutex<Option<Vault>>,
     vault_dir: PathBuf,
     allow: Mutex<Allowlist>,
+    allow_path: PathBuf,
     intel: Mutex<IntelDb>,
+    intel_path: PathBuf,
     events: Mutex<VecDeque<Event>>,
     seq: AtomicU64,
     stats: Mutex<Stats>,
@@ -165,21 +167,34 @@ pub struct Realtime {
 
 impl Realtime {
     /// Create the engine. The vault is opened (and created) on first use.
-    pub fn new(mut engine: Engine, config: Config, vault_dir: &Path) -> Realtime {
+    /// The allow-list and the intelligence database live in the default data
+    /// directory.
+    pub fn new(engine: Engine, config: Config, vault_dir: &Path) -> Realtime {
+        Realtime::with_data_dir(engine, config, &platform::data_dir(), Some(vault_dir))
+    }
+
+    /// Create the engine with every file under `data_dir`: `quarantine/`,
+    /// `allowlist.json` and `intel.json`.
+    pub fn with_data_dir(engine: Engine, config: Config, data_dir: &Path, vault_dir: Option<&Path>) -> Realtime {
+        let mut engine = engine;
         engine.options = ScanOptions {
             max_file_size: config.max_file_size(),
             scan_archives: config.scan_archives,
             ..engine.options
         };
-        let allow = Allowlist::load(&platform::data_dir().join("allowlist.json"));
-        let intel = IntelDb::load_default();
+        let allow_path = data_dir.join("allowlist.json");
+        let intel_path = data_dir.join("intel.json");
+        let allow = Allowlist::load(&allow_path);
+        let intel = IntelDb::load(&intel_path);
         let inner = Inner {
             engine,
             config: Mutex::new(config),
             vault: Mutex::new(None),
-            vault_dir: vault_dir.to_path_buf(),
+            vault_dir: vault_dir.map(|d| d.to_path_buf()).unwrap_or_else(|| data_dir.join("quarantine")),
             allow: Mutex::new(allow),
+            allow_path,
             intel: Mutex::new(intel),
+            intel_path,
             events: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(1),
             stats: Mutex::new(Stats { started: time::now_unix(), ..Default::default() }),
@@ -243,7 +258,7 @@ impl Realtime {
     }
 
     pub fn save_allowlist(&self) -> std::io::Result<()> {
-        lock(&self.inner.allow).save(&platform::data_dir().join("allowlist.json"))
+        lock(&self.inner.allow).save(&self.inner.allow_path)
     }
 
     /// Add an indicator to the local intelligence database.
@@ -252,7 +267,7 @@ impl Realtime {
     }
 
     pub fn save_intel(&self) -> std::io::Result<()> {
-        lock(&self.inner.intel).save_default()
+        lock(&self.inner.intel).save(&self.inner.intel_path)
     }
 
     /// Open the vault, creating it if necessary.

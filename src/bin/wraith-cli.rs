@@ -1,3 +1,6 @@
+//! The headless Wraith binary: the command line only.
+
 fn main() {
-    println!("wraith-cli");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(wraith::cli::run(&args));
 }
