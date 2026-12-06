@@ -21,6 +21,9 @@ pub struct RuleString {
     /// Also match the UTF-16LE form.
     pub wide: bool,
     pub nocase: bool,
+    /// Require the match to be surrounded by non-word bytes, so that "Ryuk"
+    /// does not match inside "RYUKOVAYA" or "BitRAT" inside "bitrate".
+    pub word: bool,
     pub source: String,
 }
 
@@ -31,6 +34,7 @@ impl RuleString {
             value: text.as_bytes().to_vec(),
             wide: false,
             nocase: false,
+            word: false,
             source: text.to_string(),
         }
     }
@@ -42,7 +46,7 @@ impl RuleString {
         if value.is_empty() {
             return Err(format!("rule string '{}': empty pattern", id));
         }
-        Ok(RuleString { id: id.to_string(), value, wide: false, nocase: false, source: hex.to_string() })
+        Ok(RuleString { id: id.to_string(), value, wide: false, nocase: false, word: false, source: hex.to_string() })
     }
 
     pub fn nocase(mut self) -> RuleString {
@@ -52,6 +56,11 @@ impl RuleString {
 
     pub fn wide(mut self) -> RuleString {
         self.wide = true;
+        self
+    }
+
+    pub fn word(mut self) -> RuleString {
+        self.word = true;
         self
     }
 
@@ -78,6 +87,9 @@ impl RuleString {
         if self.wide {
             j.set("wide", Json::Bool(true));
         }
+        if self.word {
+            j.set("word", Json::Bool(true));
+        }
         j
     }
 
@@ -98,6 +110,9 @@ impl RuleString {
         }
         if j.get_bool("wide").unwrap_or(false) {
             s = s.wide();
+        }
+        if j.get_bool("word").unwrap_or(false) {
+            s = s.word();
         }
         Ok(s)
     }
@@ -349,11 +364,43 @@ pub struct RuleHit {
     pub strings: Vec<(String, usize)>,
 }
 
+/// One automaton pattern: which rule string it belongs to, how long it is
+/// and whether the whole-word check applies.
+#[derive(Clone, Copy)]
+struct PatInfo {
+    key: u64,
+    len: usize,
+    wide: bool,
+    word: bool,
+}
+
 struct Compiled {
     sensitive: AhoCorasick,
-    sensitive_map: Vec<u64>,
+    sensitive_map: Vec<PatInfo>,
     insensitive: AhoCorasick,
-    insensitive_map: Vec<u64>,
+    insensitive_map: Vec<PatInfo>,
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_word_unit(u: u16) -> bool {
+    u >= 128 || is_word_byte(u as u8)
+}
+
+/// Whether the match `start..end` is not glued to word characters on either
+/// side. In the wide form the surrounding bytes are read as UTF-16 units.
+fn word_boundary_ok(data: &[u8], start: usize, end: usize, wide: bool) -> bool {
+    if wide {
+        let before = if start >= 2 { Some(u16::from_le_bytes([data[start - 2], data[start - 1]])) } else { None };
+        let after = if end + 1 < data.len() { Some(u16::from_le_bytes([data[end], data[end + 1]])) } else { None };
+        !before.map_or(false, is_word_unit) && !after.map_or(false, is_word_unit)
+    } else {
+        let before = start.checked_sub(1).and_then(|i| data.get(i)).copied();
+        let after = data.get(end).copied();
+        !before.map_or(false, is_word_byte) && !after.map_or(false, is_word_byte)
+    }
 }
 
 /// The signature database.
@@ -454,23 +501,24 @@ impl SignatureDb {
 
     pub fn recompile(&mut self) {
         let mut sens: Vec<Vec<u8>> = Vec::new();
-        let mut sens_map: Vec<u64> = Vec::new();
+        let mut sens_map: Vec<PatInfo> = Vec::new();
         let mut ins: Vec<Vec<u8>> = Vec::new();
-        let mut ins_map: Vec<u64> = Vec::new();
+        let mut ins_map: Vec<PatInfo> = Vec::new();
         for (ri, rule) in self.rules.iter().enumerate() {
             for (si, s) in rule.strings.iter().enumerate() {
                 let key = ((ri as u64) << 32) | si as u64;
-                let mut forms = vec![s.value.clone()];
+                let mut forms = vec![(s.value.clone(), false)];
                 if s.wide {
-                    forms.push(RuleString::utf16(&s.value));
+                    forms.push((RuleString::utf16(&s.value), true));
                 }
-                for f in forms {
+                for (f, wide) in forms {
+                    let info = PatInfo { key, len: f.len(), wide, word: s.word };
                     if s.nocase {
                         ins.push(f.iter().map(|b| b.to_ascii_lowercase()).collect());
-                        ins_map.push(key);
+                        ins_map.push(info);
                     } else {
                         sens.push(f);
-                        sens_map.push(key);
+                        sens_map.push(info);
                     }
                 }
             }
@@ -511,9 +559,12 @@ impl SignatureDb {
     /// Match all rules against `data`.
     pub fn scan(&self, data: &[u8], format: Option<&str>, size: u64) -> Vec<RuleHit> {
         let mut hits: HashMap<u64, usize> = HashMap::new();
-        let record = |map: &[u64], p: usize, end: usize, hits: &mut HashMap<u64, usize>| {
-            if let Some(&k) = map.get(p) {
-                hits.entry(k).or_insert(end);
+        let record = |map: &[PatInfo], p: usize, end: usize, hits: &mut HashMap<u64, usize>| {
+            if let Some(info) = map.get(p) {
+                if info.word && !word_boundary_ok(data, end.saturating_sub(info.len), end, info.wide) {
+                    return;
+                }
+                hits.entry(info.key).or_insert(end);
             }
         };
         self.compiled.sensitive.find_all(data, |p, e| record(&self.compiled.sensitive_map, p, e, &mut hits));
@@ -652,6 +703,11 @@ fn si(id: &str, text: &str) -> RuleString {
     RuleString::text(id, text).nocase()
 }
 
+/// A family name on its own: case-insensitive, but only as a whole word.
+fn n(id: &str, text: &str) -> RuleString {
+    RuleString::text(id, text).nocase().word()
+}
+
 fn sw(id: &str, text: &str) -> RuleString {
     RuleString::text(id, text).nocase().wide()
 }
@@ -776,35 +832,35 @@ fn builtin_rules() -> Vec<Rule> {
         "DcRAT",
         "DcRAT",
         "DcRAT is a .NET remote access trojan with plugin support.",
-        vec![si("a", "DcRat"), si("b", "DcRAT"), s("c", "DC RAT"), si("d", "dcrat")],
+        vec![n("a", "DcRat"), n("b", "DcRAT"), s("c", "DC RAT"), n("d", "dcrat")],
         Cond::Them,
     ));
     r.push(rat(
         "VenomRAT",
         "VenomRAT",
         "VenomRAT is a .NET remote access trojan derived from AsyncRAT and Quasar.",
-        vec![si("a", "VenomRAT"), s("b", "Venom RAT"), si("c", "VenomClient"), si("d", "Venom_Client")],
+        vec![n("a", "VenomRAT"), s("b", "Venom RAT"), n("c", "VenomClient"), si("d", "Venom_Client")],
         Cond::Them,
     ));
     r.push(rat(
         "XWorm",
         "XWorm",
         "XWorm is a .NET remote access trojan distributed through phishing and USB worms.",
-        vec![si("a", "XWormV5"), si("b", "XWormV4"), si("c", "XWormV3"), si("d", "XWorm"), si("e", "Xworm_")],
+        vec![n("a", "XWormV5"), n("b", "XWormV4"), n("c", "XWormV3"), n("d", "XWorm"), si("e", "Xworm_")],
         Cond::Them,
     ));
     r.push(rat(
         "LimeRAT",
         "LimeRAT",
         "LimeRAT is a .NET remote access trojan with cryptomining and ransomware features.",
-        vec![si("a", "LimeRAT"), si("b", "Lime-RAT"), si("c", "LimeRAT-Builder")],
+        vec![n("a", "LimeRAT"), n("b", "Lime-RAT"), n("c", "LimeRAT-Builder")],
         Cond::Them,
     ));
     r.push(rat(
         "BitRAT",
         "BitRAT",
         "BitRAT is a .NET remote access trojan sold as a commercial tool.",
-        vec![si("a", "BitRAT"), si("b", "BitRAT_Client")],
+        vec![n("a", "BitRAT"), si("b", "BitRAT_Client")],
         Cond::Them,
     ));
     r.push(rat(
@@ -824,7 +880,7 @@ fn builtin_rules() -> Vec<Rule> {
         "NanoCore",
         "NanoCore",
         "NanoCore is a .NET remote access trojan with a plugin architecture.",
-        vec![si("a", "NanoCore"), si("b", "ClientPluginHost"), si("c", "PluginCommand"), s("d", "NanoCore.Client")],
+        vec![n("a", "NanoCore"), n("b", "ClientPluginHost"), n("c", "PluginCommand"), s("d", "NanoCore.Client")],
         Cond::Any(vec![Cond::any(&["a", "d"]), Cond::all(&["b", "c"])]),
     ));
 
@@ -834,7 +890,7 @@ fn builtin_rules() -> Vec<Rule> {
         "njRAT",
         "njRAT (Bladabindi) is a long-running remote access trojan spread through phishing and USB drives.",
         vec![
-            si("family", "njRAT"),
+            n("family", "njRAT"),
             s("im", "im523"),
             s("pipe", "|'|'|"),
             s("arrow", "[<==]"),
@@ -855,9 +911,9 @@ fn builtin_rules() -> Vec<Rule> {
             si("mutex", "Remcos_Mutex"),
             si("prefix", "remcos_"),
             si("ver", "Remcos v"),
-            si("name", "Remcos"),
-            si("res", "SETTINGS"),
-            si("kl", "keylogger"),
+            n("name", "Remcos"),
+            n("res", "SETTINGS"),
+            n("kl", "keylogger"),
         ],
         Cond::Any(vec![Cond::any(&["vendor", "mutex", "prefix", "ver"]), Cond::all(&["name", "res", "kl"])]),
     ));
@@ -877,77 +933,77 @@ fn builtin_rules() -> Vec<Rule> {
         "Gh0st",
         "Gh0st",
         "Gh0st RAT is a remote access trojan family whose variants are identified by a five-byte protocol tag.",
-        vec![s("a", "Gh0stUpdate"), si("b", "Gh0st"), s("c", "LURK0"), si("d", "PCRat"), si("e", "Spidern")],
+        vec![s("a", "Gh0stUpdate"), n("b", "Gh0st"), s("c", "LURK0"), n("d", "PCRat"), n("e", "Spidern")],
         Cond::Them,
     ));
     r.push(rat(
         "DarkComet",
         "DarkComet",
         "DarkComet is a remote access trojan with keylogging and DDoS features.",
-        vec![s("a", "KCMDDC"), si("b", "DarkComet"), s("c", "DCDATA"), s("d", "DC_MUTEX-"), si("e", "DarkComet.exe")],
+        vec![s("a", "KCMDDC"), n("b", "DarkComet"), s("c", "DCDATA"), s("d", "DC_MUTEX-"), si("e", "DarkComet.exe")],
         Cond::Them,
     ));
     r.push(rat(
         "PoisonIvy",
         "PoisonIvy",
         "Poison Ivy is a remote access trojan used in targeted intrusions.",
-        vec![si("a", "PoisonIvy"), si("b", "Poison Ivy"), si("c", "PIVY"), si("d", "poisonivy")],
+        vec![n("a", "PoisonIvy"), n("b", "Poison Ivy"), n("c", "PIVY"), n("d", "poisonivy")],
         Cond::Them,
     ));
     r.push(rat(
         "NetWire",
         "NetWire",
         "NetWire is a multi-platform remote access trojan.",
-        vec![si("a", "NetWiredRC"), si("b", "NetWireRC"), si("c", "NetWire")],
+        vec![n("a", "NetWiredRC"), n("b", "NetWireRC"), n("c", "NetWire")],
         Cond::Them,
     ));
     r.push(rat(
         "ImminentMonitor",
         "ImminentMonitor",
         "Imminent Monitor is a commercial remote administration tool abused as a trojan.",
-        vec![si("a", "ImminentMonitor"), si("b", "Imminent Monitor")],
+        vec![n("a", "ImminentMonitor"), n("b", "Imminent Monitor")],
         Cond::Them,
     ));
     r.push(rat(
         "Warzone",
         "WarzoneRAT",
         "Warzone RAT (AV-Continuum) is a remote access trojan with a credential stealer.",
-        vec![si("a", "WARZONE RAT"), si("b", "WarzoneRAT"), si("c", "Warzone Client")],
+        vec![n("a", "WARZONE RAT"), n("b", "WarzoneRAT"), n("c", "Warzone Client")],
         Cond::Them,
     ));
     r.push(rat(
         "XtremeRAT",
         "XtremeRAT",
         "XtremeRAT is a remote access trojan spread through spear-phishing.",
-        vec![si("a", "XtremeRAT"), si("b", "Xtreme RAT")],
+        vec![n("a", "XtremeRAT"), n("b", "Xtreme RAT")],
         Cond::Them,
     ));
     r.push(rat(
         "CyberGate",
         "CyberGate",
         "CyberGate is a remote access trojan with a builder and plugin system.",
-        vec![si("a", "CyberGate"), si("b", "CyberGateRAT")],
+        vec![n("a", "CyberGate"), n("b", "CyberGateRAT")],
         Cond::Them,
     ));
     r.push(rat(
         "BlackShades",
         "BlackShades",
         "BlackShades is a remote access trojan with webcam and keylogging features.",
-        vec![si("a", "BlackShades"), si("b", "bshades")],
+        vec![n("a", "BlackShades"), n("b", "bshades")],
         Cond::Them,
     ));
     r.push(rat(
         "SpyNet",
         "SpyNet",
         "Spy-Net is a remote access trojan with a graphical builder.",
-        vec![si("a", "SpyNet"), si("b", "Spy-Net")],
+        vec![n("a", "SpyNet"), n("b", "Spy-Net")],
         Cond::Them,
     ));
     r.push(rat(
         "Turkojan",
         "Turkojan",
         "Turkojan is a remote access trojan with keylogging and webcam capture.",
-        vec![si("a", "Turkojan"), si("b", "TurkojanRAT")],
+        vec![n("a", "Turkojan"), n("b", "TurkojanRAT")],
         Cond::Them,
     ));
 
@@ -956,24 +1012,24 @@ fn builtin_rules() -> Vec<Rule> {
         "PlugX",
         "PlugX",
         "PlugX is a modular backdoor used by several China-nexus threat groups.",
-        vec![si("a", "Zxshell"), s("b", "GULP"), s("c", "boot.ldr"), s("d", "RasTls"), si("e", "PlugX")],
+        vec![n("a", "Zxshell"), s("b", "GULP"), s("c", "boot.ldr"), s("d", "RasTls"), n("e", "PlugX")],
         Cond::Them,
     ));
     r.push(rat(
         "ShadowPad",
         "ShadowPad",
         "ShadowPad is a modular backdoor used in supply-chain intrusions.",
-        vec![si("a", "ShadowPad"), s("b", "tprotobuf")],
+        vec![n("a", "ShadowPad"), s("b", "tprotobuf")],
         Cond::Them,
     ));
-    r.push(rat("HTran", "HTran", "HTran is a port-forwarding tool used by threat actors for lateral movement.", vec![si("a", "HTran"), si("b", "htran.exe")], Cond::Them));
+    r.push(rat("HTran", "HTran", "HTran is a port-forwarding tool used by threat actors for lateral movement.", vec![n("a", "HTran"), si("b", "htran.exe")], Cond::Them));
 
     // ---- Other malware families --------------------------------------------
     r.push(malware(
         "AgentTesla",
         "Agent Tesla info stealer",
         "Agent Tesla is a .NET information stealer that also gives remote access.",
-        vec![si("a", "AgentTesla"), si("b", "Agent Tesla")],
+        vec![n("a", "AgentTesla"), n("b", "Agent Tesla")],
         Cond::Them,
         100,
     ));
@@ -981,7 +1037,7 @@ fn builtin_rules() -> Vec<Rule> {
         "RedLine",
         "RedLine Stealer",
         "RedLine is an information stealer that harvests browser and crypto-wallet credentials.",
-        vec![si("a", "RedLineStealer"), s("b", "RedLine Stealer"), s("c", "RedLine.Communication")],
+        vec![n("a", "RedLineStealer"), s("b", "RedLine Stealer"), s("c", "RedLine.Communication")],
         Cond::Them,
         100,
     ));
@@ -989,7 +1045,7 @@ fn builtin_rules() -> Vec<Rule> {
         "FormBook",
         "FormBook / XLoader",
         "FormBook (XLoader) is a form-grabber and info stealer with remote access features.",
-        vec![si("a", "FormBook"), si("b", "XLoader")],
+        vec![n("a", "FormBook"), n("b", "XLoader")],
         Cond::Them,
         100,
     ));
@@ -997,7 +1053,7 @@ fn builtin_rules() -> Vec<Rule> {
         "LokiBot",
         "LokiBot",
         "LokiBot is a credential stealer and backdoor.",
-        vec![si("a", "LokiBot"), si("b", "Loki PWS")],
+        vec![n("a", "LokiBot"), n("b", "Loki PWS")],
         Cond::Them,
         100,
     ));
@@ -1005,7 +1061,7 @@ fn builtin_rules() -> Vec<Rule> {
         "WannaCry",
         "WannaCry ransomware",
         "WannaCry is a self-propagating ransomware worm.",
-        vec![si("a", "WannaCry"), s("b", "@WanaDecryptor@.exe"), si("c", "tasksche.exe"), s("d", "WANACRY!")],
+        vec![n("a", "WannaCry"), s("b", "@WanaDecryptor@.exe"), si("c", "tasksche.exe"), s("d", "WANACRY!")],
         Cond::Them,
         100,
     ));
@@ -1013,7 +1069,7 @@ fn builtin_rules() -> Vec<Rule> {
         "LockBit",
         "LockBit ransomware",
         "LockBit is a ransomware-as-a-service operation.",
-        vec![si("a", "LockBit"), s("b", "restore-my-files.txt"), si("c", ".lockbit")],
+        vec![n("a", "LockBit"), s("b", "restore-my-files.txt"), si("c", ".lockbit")],
         Cond::Them,
         100,
     ));
@@ -1021,7 +1077,7 @@ fn builtin_rules() -> Vec<Rule> {
         "REvil",
         "REvil / Sodinokibi ransomware",
         "REvil (Sodinokibi) is a ransomware-as-a-service operation.",
-        vec![si("a", "Sodinokibi"), s("b", "expand_readme.txt"), si("c", "REvil")],
+        vec![n("a", "Sodinokibi"), s("b", "expand_readme.txt"), n("c", "REvil")],
         Cond::Them,
         100,
     ));
@@ -1029,7 +1085,7 @@ fn builtin_rules() -> Vec<Rule> {
         "Ryuk",
         "Ryuk ransomware",
         "Ryuk is a ransomware family deployed after TrickBot or Emotet infections.",
-        vec![s("a", "RyukReadMe.txt"), si("b", "Ryuk")],
+        vec![s("a", "RyukReadMe.txt"), n("b", "Ryuk")],
         Cond::Them,
         100,
     ));
@@ -1037,7 +1093,7 @@ fn builtin_rules() -> Vec<Rule> {
         "BlackCat",
         "BlackCat / ALPHV ransomware",
         "BlackCat (ALPHV) is a Rust-based ransomware-as-a-service operation.",
-        vec![s("a", "---==ACCESS YOUR DATA==---"), si("b", "ALPHV"), si("c", "BlackCat")],
+        vec![s("a", "---==ACCESS YOUR DATA==---"), n("b", "ALPHV"), n("c", "BlackCat")],
         Cond::Them,
         100,
     ));
@@ -1045,7 +1101,7 @@ fn builtin_rules() -> Vec<Rule> {
         "Locky",
         "Locky ransomware",
         "Locky is a ransomware family spread through malicious macro documents.",
-        vec![s("a", ".locky"), s("b", "_Locky_recover_instructions.txt"), si("c", "Locky")],
+        vec![s("a", ".locky"), s("b", "_Locky_recover_instructions.txt"), n("c", "Locky")],
         Cond::Them,
         100,
     ));
@@ -1122,19 +1178,24 @@ fn builtin_rules() -> Vec<Rule> {
             si("wr", "webrequest"),
             si("curl", "curl "),
             si("wget", "wget "),
-            si("pipe", "|"),
-            si("sh", "sh"),
-            si("bash", "bash"),
+            si("psh", "| sh"),
+            si("psh2", "|sh"),
+            si("pbash", "| bash"),
+            si("pbash2", "|bash"),
         ],
         condition: Cond::Any(vec![
             Cond::all(&["iex", "dl"]),
             Cond::all(&["invoke", "dl"]),
             Cond::all(&["wc", "iex"]),
             Cond::all(&["wr", "iex"]),
-            Cond::all(&["curl", "pipe", "sh"]),
-            Cond::all(&["curl", "pipe", "bash"]),
-            Cond::all(&["wget", "pipe", "sh"]),
-            Cond::all(&["wget", "pipe", "bash"]),
+            Cond::all(&["curl", "psh"]),
+            Cond::all(&["curl", "psh2"]),
+            Cond::all(&["curl", "pbash"]),
+            Cond::all(&["curl", "pbash2"]),
+            Cond::all(&["wget", "psh"]),
+            Cond::all(&["wget", "psh2"]),
+            Cond::all(&["wget", "pbash"]),
+            Cond::all(&["wget", "pbash2"]),
         ]),
         mitre: vec!["T1059".into(), "T1105".into()],
         tags: vec!["script".into()],
@@ -1321,9 +1382,37 @@ mod tests {
             let mut db2 = SignatureDb::empty();
             db2.rules.push(back);
             db2.recompile();
-            let sample = format!("{}{}", rule.strings[0].source, rule.strings[0].source);
+            // Surrounded by separators, as the string would be in a real file.
+            let sample = format!("x {} y", rule.strings[0].source);
             assert!(!db2.scan(sample.as_bytes(), None, sample.len() as u64).is_empty());
         }
+    }
+
+    #[test]
+    fn family_names_match_only_as_whole_words() {
+        let db = SignatureDb::builtin();
+        let ids = |data: &[u8]| -> Vec<String> {
+            db.scan(data, None, data.len() as u64).iter().map(|h| db.rules[h.rule_index].id.clone()).collect()
+        };
+        // Names that are substrings of ordinary words or of other names.
+        let noise = b"RYUKOVAYA bitrate Dcrates/core hTransfer REVILEYEDFACEFACT";
+        assert!(ids(noise).is_empty(), "{:?}", ids(noise));
+        assert!(ids(b"payload (Ryuk) sample").contains(&"MAL.Ryuk".to_string()));
+        assert!(ids(b"the BitRAT_Client class").contains(&"RAT.BitRAT".to_string()));
+        assert!(ids(b"a DcRAT.exe b").contains(&"RAT.DcRAT".to_string()));
+        // The flag survives a JSON round trip.
+        let json = r#"[{"id":"T.Word","name":"word","score":50,
+            "strings":[{"id":"a","text":"Beacon","nocase":true,"wide":true,"word":true}],"condition":{"them":"any"}}]"#;
+        let mut db2 = SignatureDb::empty();
+        assert_eq!(db2.import_json(json).unwrap(), 1);
+        assert!(db2.rules[0].strings[0].word);
+        assert!(db2.rules[0].strings[0].to_json().get_bool("word").unwrap_or(false));
+        assert!(db2.scan(b"xx BeaconXxx xx", None, 15).is_empty());
+        assert_eq!(db2.scan(b"xx Beacon xx", None, 12).len(), 1);
+        // Wide form: the neighbouring unit decides.
+        let wide = |t: &str| -> Vec<u8> { t.bytes().flat_map(|b| [b, 0]).collect() };
+        assert!(db2.scan(&wide("(Beacon)"), None, 16).len() == 1);
+        assert!(db2.scan(&wide("XBeaconX"), None, 16).is_empty());
     }
 
     #[test]

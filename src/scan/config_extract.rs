@@ -332,14 +332,20 @@ fn parse_cs_tlv(plain: &[u8]) -> Option<ExtractedConfig> {
     };
     let mut i = 0usize;
     let mut known = 0usize;
+    let mut text_fields = 0usize;
     let mut has_type = false;
     let mut has_port = false;
+    let mut last_ty = 0u16;
     while i + 4 <= plain.len() && cfg.fields.len() < 64 {
         let ty = u16::from_le_bytes([plain[i], plain[i + 1]]);
         let len = u16::from_le_bytes([plain[i + 2], plain[i + 3]]) as usize;
-        if ty == 0 || ty > 100 || len > 1024 || i + 4 + len > plain.len() {
+        // A beacon stores its options in ascending order, each with a
+        // non-empty value. Random bytes that happen to look like a TLV list
+        // almost never keep that up for more than a few entries.
+        if ty <= last_ty || ty > 100 || len == 0 || len > 1024 || i + 4 + len > plain.len() {
             break;
         }
+        last_ty = ty;
         let v = &plain[i + 4..i + 4 + len];
         let value = match len {
             2 => u16::from_le_bytes([v[0], v[1]]).to_string(),
@@ -356,14 +362,26 @@ fn parse_cs_tlv(plain: &[u8]) -> Option<ExtractedConfig> {
         if cs_field_name(ty) != "Option" {
             known += 1;
         }
+        if len >= 4 && printable_ratio(v) >= 0.9 {
+            text_fields += 1;
+        }
         if ty == 1 {
+            // 0 = HTTP, 1 = HTTPS, 8 = DNS, 10 = SMB, 12 = TCP.
+            if len != 2 || u16::from_le_bytes([v[0], v[1]]) > 20 {
+                return None;
+            }
             has_type = true;
         }
         if ty == 2 {
-            has_port = true;
-            if let Ok(p) = value.parse::<u16>() {
-                push_port_ioc(&mut cfg, p, "c2 port", 95);
+            if len != 2 {
+                return None;
             }
+            let p = u16::from_le_bytes([v[0], v[1]]);
+            if p == 0 {
+                return None;
+            }
+            has_port = true;
+            push_port_ioc(&mut cfg, p, "c2 port", 95);
         }
         if ty == 8 {
             for host in value.split(',') {
@@ -378,7 +396,9 @@ fn parse_cs_tlv(plain: &[u8]) -> Option<ExtractedConfig> {
         cfg.set(cs_field_name(ty), value);
         i += 4 + len;
     }
-    if cfg.fields.len() < 5 || known < 4 || !has_type || !has_port {
+    // A real configuration carries a beacon type, a port, a server, a user
+    // agent and a URI, which is far more structure than chance produces.
+    if cfg.fields.len() < 8 || known < 6 || text_fields < 2 || !has_type || !has_port {
         return None;
     }
     cfg.confidence = 96;
